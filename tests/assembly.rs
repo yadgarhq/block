@@ -670,3 +670,38 @@ fn the_chart_mounts_the_shared_configmap_where_this_binary_looks_for_it() {
         mounted.path().display()
     );
 }
+
+/// B5 criterion 12 (D4): the crate has no `sqlx` and no `yadgar-store`
+/// dependency. A logic service reaches its data only over the `-db` API.
+///
+/// `Cargo.lock` is the resolved dependency graph `cargo tree` prints, so the
+/// check reads it rather than running cargo inside a test, as agent-prompt's
+/// AP5 check does. Every package in the lock is in the tree of some target of
+/// this crate, dev-dependencies included, so an absence here is an absence
+/// from `cargo tree` too.
+#[test]
+fn the_crate_has_no_sqlx_and_no_yadgar_store() {
+    let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock"))
+        .expect("Cargo.lock is committed");
+    let names: Vec<&str> = lock
+        .lines()
+        .filter_map(|l| l.strip_prefix("name = \""))
+        .filter_map(|l| l.strip_suffix('"'))
+        .collect();
+    assert!(
+        names.contains(&"yadgar-block"),
+        "the lock must list this crate, or the parse is wrong: {names:?}"
+    );
+    assert!(
+        names.contains(&"prost"),
+        "the lock must list the generated code's runtime, or the parse is wrong"
+    );
+    let banned: Vec<&&str> = names
+        .iter()
+        .filter(|n| n.starts_with("sqlx") || **n == "yadgar-store")
+        .collect();
+    assert!(
+        banned.is_empty(),
+        "D4: block holds no store, but the dependency graph has {banned:?}"
+    );
+}
