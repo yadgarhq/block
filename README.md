@@ -1,115 +1,41 @@
 # block
 
-**This is `yadgarhq/module-template`, a GitHub template repository.** It holds
-the block of a stateless **logic module**: boot, required knobs, serving TLS,
-the drain on SIGTERM, the certificate rotation watch, the lazy dial to its
-`-db` twin, and a chart that renders. It holds no domain code and serves no
-RPC. Its twin, the block of a `-db`, is
-[`yadgarhq/module-template-db`](https://github.com/yadgarhq/module-template-db).
-It is copied from `yadgarhq/task`, with task's domain code removed (ADR-1617).
+The logic tier of the block module (ADR-1617, ADR-1628). A block is a named,
+bounded piece of context that a client pulls at session start, at one of the
+four levels SYSTEM, ORG, TEAM and USER (ADR-1618, ADR-1688). This service holds
+no store: it reaches `block-db` over that service's API, and only the gateway
+calls it.
 
-Decisions in [`yadgarhq/docs`](https://github.com/yadgarhq/docs): D4 (the twin
-split), D23 (client-side balancing), D70 (how the protos get here).
+Decisions in [`yadgarhq/docs`](https://github.com/yadgarhq/docs): stage B5 of
+`plans/the-block-module.md`; D4 (the twin split), D23 (client-side
+balancing), D67 (one telemetry record per call), D70 (how the protos get
+here).
 
-## Create a module from this template
+## The service
 
-The estate's modules come in twins (D4). A logic module comes from
-[`yadgarhq/module-template`](https://github.com/yadgarhq/module-template), and
-its `-db` comes from
-[`yadgarhq/module-template-db`](https://github.com/yadgarhq/module-template-db)
-(ADR-1617). A logic module with no store (for example `llm`) uses only the
-first template.
+`yadgar.blockapi.v1.BlockService`, vendored from `yadgarhq/proto` at the tag
+in `PROTO_VERSION`, over `yadgar.block.v1.BlockDbService`.
 
-### 1. Create the repositories
+- `CreateBlock` checks every bound, then passes the request through. A write
+  makes a USER row only; the request names no level.
+- `ReadBlocks` makes one `ResolveBlocks` call and returns its `blocks` and
+  `ambiguous` unchanged. A name two of the caller's teams define is data in
+  the answer, never a refusal (ADR-1691).
+- `FindBlocks` passes one `ListBlocks` call through, at every level
+  (ADR-1692).
+- `EditBlock` and `RemoveBlock` run task's order: the request checks, the
+  caller fingerprint (ADR-1051 rule 5), `LookupWrite`, the read, then the CAS
+  write. `VERSION_MISMATCH:` is added only after the store refuses and only
+  when the read showed another version.
+- A row that the read shows at a level other than USER is seeded. An edit or
+  a removal of it is `FAILED_PRECONDITION` `SEEDED_READ_ONLY:`, and no write is
+  sent (ADR-1706 SQ2, ADR-1625).
+- `BLOCK_BUDGET:` from `block-db` reaches the caller with its code and its
+  message (ADR-1689).
 
-```bash
-gh repo create yadgarhq/<module>    --public --template yadgarhq/module-template
-gh repo create yadgarhq/<module>-db --public --template yadgarhq/module-template-db
-```
-
-Clone each one into `/tmp`, then install its hooks before the first edit:
-
-```bash
-git clone git@github.com:yadgarhq/<module>.git /tmp/<module> && cd /tmp/<module>
-pre-commit install --install-hooks
-```
-
-### 2. Rename the block token
-
-The word `block` is the placeholder for the module name. It occurs in
-five spellings. Set each spelling of the new name, then run the block in the
-repository root. The block applies the replacements in this order, because
-`block` is part of every other spelling.
-
-| token     | meaning                                        | example for `agent-prompt` |
-| --------- | ---------------------------------------------- | -------------------------- |
-| `blockDb` | the chart key of the `-db` twin (camel case)   | `agentPromptDb`            |
-| `BlockDb` | a Rust type or proto service name (Pascal)     | `AgentPromptDb`            |
-| `BLOCK`   | an environment variable prefix                 | `AGENT_PROMPT`             |
-| `block_`  | a Rust identifier, crate path or database name | `agent_prompt_`            |
-| `block`   | the module, crate, chart and Service name      | `agent-prompt`             |
-
-```bash
-kebab=agent-prompt snake=agent_prompt upper=AGENT_PROMPT camel=agentPrompt pascal=AgentPrompt
-git ls-files -z | xargs -0 sed -i \
-  -e "s/blockDb/${camel}Db/g" -e "s/BlockDb/${pascal}Db/g" \
-  -e "s/BLOCK/${upper}/g" \
-  -e "s/block_/${snake}_/g" -e "s/_block/_${snake}/g" \
-  -e "s/block/${kebab}/g"
-git ls-files | grep -ci block   # expect 0 file names
-git grep -ci block               # expect no output
-```
-
-Then make the tree green again:
-
-```bash
-cargo fmt
-cargo build          # rewrites the package name in Cargo.lock
-cargo test --all-features   # a -db needs YADGAR_TEST_DSN (see "Local development")
-pre-commit run --all-files || pre-commit run --all-files   # prettier re-aligns tables
-```
-
-### 3. Make it the module's own
-
-- Replace this section and the title of this README with the module's purpose.
-- Set the `description` in `Cargo.toml` and `chart/Chart.yaml`.
-- Add the module's proto. Add its package to `PROTO_PATHS` and run
-  `make proto`, then copy `build.rs` and the `pb` module in `src/lib.rs` from
-  `yadgarhq/task` (or `task-db`). Keep `PROTO_VERSION`: the shared CI installs
-  `protoc` only when it exists, and `yadgar-telemetry` needs `protoc` to build.
-- Add the service. The places are marked `THE MODULE'S SERVICES GO HERE`
-  (`src/boot.rs` in a logic module, `src/main.rs` in a `-db`). In a `-db`,
-  add the first migration in `src/schema.rs`.
-
-### 4. Commit, then protect the repository
-
-An empty repository has no base for a pull request. So the first commit goes
-straight to `main`, signed and through the hooks (never `--no-verify`), before
-the rulesets exist. Every later change goes through a pull request.
-
-After the first push:
-
-- **Settings.** Squash merge only, title `PR_TITLE`, message `PR_BODY`, and
-  delete the branch on merge, as `yadgarhq/task` has them.
-- **Rulesets.** Copy `main` and `release-tags` from `yadgarhq/task` (they are
-  the same in every module repository, ADR-0996). `main` requires the check
-  `ci / passed`, which is the name of the `ci` job in `.github/workflows/ci.yaml`.
-- **Topics.** `yadgar-class-service` sets the hook class and opts the
-  repository in to releases: the next merge to `main` cuts `v0.1.0` and
-  publishes the image and chart. Set it when the module is ready to release.
-  `yadgar-deployable` wires the module into the estate; set it with the chart
-  and argocd wiring.
-- **Wiring.** Pin the chart in the parent chart `yadgarhq/chart`, add the
-  module to `yadgarhq/argocd`, and classify the new chart knobs (ADR-0705).
-- **Confirmation.** A new module needs the ADR-0574 confirmation first.
-
-### Keeping this template current
-
-The template repositories carry no class topic, so they never release. A
-consequence is that the actions fan-out and the sweep do not move their
-`yadgarhq/actions` hook rev; a person moves it in a pull request. ADR-1617's
-revisit trigger is a module that fails CI on creation because the template
-drifted.
+The bounds: a name matches `^[a-z][a-z0-9_-]{0,63}$` (ADR-1640); `byte_cap`
+is 1 to 8,192, and 0 on a create means 2,048; content is 0 to `byte_cap`
+bytes. Every write carries an idempotency key of 1 to 255 characters.
 
 ## It holds no store, and that absence is the design
 

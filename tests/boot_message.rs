@@ -239,3 +239,19 @@ fn an_absent_server_limit_is_refused_naming_the_variable_and_the_chart_key() {
         );
     }
 }
+
+/// B5 criterion 13: `BLOCK_DB_HOST` and `BLOCK_DB_PORT` have no compiled-in
+/// default, so each one absent refuses the boot, naming the variable. Read
+/// before `shared.yaml`, so no mount namespace.
+#[test]
+fn an_absent_db_host_or_port_names_the_variable() {
+    for absent in ["BLOCK_DB_HOST", "BLOCK_DB_PORT"] {
+        let mut vars = cleartext_env();
+        vars.retain(|(k, _)| *k != absent);
+        let line = refusal_without_mounts(&vars);
+        assert!(
+            line.contains(absent),
+            "{absent} absent: the refusal must name it: {line}"
+        );
+    }
+}

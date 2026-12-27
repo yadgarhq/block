@@ -34,3 +34,9 @@ tls:
 blockDb:
   tls:
     enabled: true
+# networkPolicy.clients: the same list as `chart/values.yaml` (stage B5 of
+# `plans/the-block-module.md`). Only the gateway calls this service, so every
+# offline render measures the shipped admission rule. `tests/chart_clients.rs`
+# holds both files to `[gateway]`.
+networkPolicy:
+  clients: [gateway]
