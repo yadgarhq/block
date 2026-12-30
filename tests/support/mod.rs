@@ -32,6 +32,8 @@
 
 /// The scripted `BlockDbService` the handler suites call (B5).
 pub mod db_stub;
+/// `block` over real TLS, for the `SyncBlocks` caller check (seeds SD-B3).
+pub mod seeder_rig;
 
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::ExitStatusExt;

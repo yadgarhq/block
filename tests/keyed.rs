@@ -89,7 +89,11 @@ async fn the_key_takes_1_to_255_characters_on_every_write() {
         .create_block(Request::new(create(&"k".repeat(255))))
         .await
         .expect("255 characters is within the bound");
-    assert_eq!(seen.lock().unwrap().order, vec!["CreateBlock"]);
+    // The name-claim read (seeds SD-B3), then the create.
+    assert_eq!(
+        seen.lock().unwrap().order,
+        vec!["ResolveBlocks", "CreateBlock"]
+    );
 }
 
 /// Criterion 6: a recorded update for `k1` is returned with no read and no

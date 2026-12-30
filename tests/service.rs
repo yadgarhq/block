@@ -49,7 +49,12 @@ async fn a_create_reaches_the_store_with_its_key_and_fields() {
     assert_eq!(answer.meta.expect("meta").id, "yadgar:block:gotchas");
 
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.order, vec!["CreateBlock"]);
+    // The name-claim read in the caller's scope (seeds SD-B3), then the create.
+    assert_eq!(seen.order, vec!["ResolveBlocks", "CreateBlock"]);
+    assert_eq!(
+        seen.resolve,
+        vec![db::ResolveBlocksRequest { scope: scope() }]
+    );
     assert_eq!(
         seen.create[0],
         db::CreateBlockRequest {

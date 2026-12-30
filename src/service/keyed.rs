@@ -8,8 +8,8 @@
 //! repeated key is a replay. So edit and remove ask the claim ledger first,
 //! after their request-only checks and before anything else.
 //!
-//! **THE SEEDED CHECK RUNS ON THE READ.** A row that the read shows at a level
-//! other than USER is refused with `SEEDED_READ_ONLY:` and no write is sent
+//! **THE SEEDED CHECK RUNS ON THE READ.** A row that the read shows with an
+//! origin other than USER is refused with `SEEDED_READ_ONLY:` and no write is sent
 //! (ADR-1706 SQ2). A remove whose read finds nothing has no level to check:
 //! it goes on to the store, which decides (task's `remove_read`).
 //!
@@ -144,7 +144,7 @@ impl Block {
             .into_inner()
             .block
             .ok_or_else(|| Status::not_found("no such block in this scope"))?;
-        seeded::check(current.level, "edit")?;
+        seeded::check(&current, "edit")?;
         if writes("content") && new_cap.is_none() {
             bounds::check_content(&req.content, current.byte_cap)?;
         }
@@ -219,7 +219,7 @@ impl Block {
 
     /// The remove's pre-write read (task's `remove_read`, ADR-1050): the
     /// version it saw, or `None` when the block is not there to read. A row it
-    /// does read must be a USER row (ADR-1706 SQ2). A NOT_FOUND goes on to the
+    /// does read must be of origin USER (ADR-1706 SQ2). A NOT_FOUND goes on to the
     /// store, which decides.
     async fn remove_read(
         &self,
@@ -230,7 +230,7 @@ impl Block {
         match self.get(deadline, scope, id).await {
             Ok(got) => match got.into_inner().block {
                 Some(row) => {
-                    seeded::check(row.level, "removal")?;
+                    seeded::check(&row, "removal")?;
                     Ok(Some(row.meta.map_or(0, |m| m.version)))
                 }
                 None => Ok(None),

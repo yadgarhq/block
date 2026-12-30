@@ -4,12 +4,13 @@
 
 use tonic::{Request, Response, Status};
 use yadgar_dial::Deadline;
+use yadgar_lifecycle::serve_tls::caller_common_name;
 use yadgar_telemetry::estimator::Class;
 use yadgar_telemetry::grpc::status_name;
 use yadgar_telemetry::observe::{Call, Outcome};
 use yadgar_telemetry::pb::yadgar::telemetry::v1::Kind;
 
-use super::{bounds, passthrough, tel_scope, Block};
+use super::{bounds, passthrough, sync, tel_scope, Block};
 use crate::pb::yadgar::block::v1 as db;
 use crate::pb::yadgar::blockapi::v1 as api;
 use crate::pb::yadgar::blockapi::v1::block_service_server::BlockService;
@@ -50,6 +51,9 @@ impl BlockService for Block {
                 bounds::check_name(&req.name)?;
                 bounds::check_byte_cap(req.byte_cap, true)?;
                 bounds::check_content(&req.content, bounds::create_cap(req.byte_cap))?;
+                // The name claim (seeds OR4 (c)) before the write: a name a
+                // SYSTEM, ORG or caller's TEAM row holds is ALREADY_EXISTS.
+                self.check_claim(deadline, &req.scope, &req.name).await?;
                 // No level: `block-db` makes a USER row (ADR-1688).
                 let request = db::CreateBlockRequest {
                     idempotency: req.idempotency,
@@ -193,6 +197,41 @@ impl BlockService for Block {
                 rows: 1,
                 ..Default::default()
             },
+            status_name,
+        )
+        .await
+        .map(Response::new)
+    }
+
+    /// The seeder's whole-set sync (seeds SD-B3): the caller check, then one
+    /// `SyncBlocks` relayed to `block-db` (`sync`).
+    async fn sync_blocks(
+        &self,
+        request: Request<api::SyncBlocksRequest>,
+    ) -> Result<Response<api::SyncBlocksResponse>, Status> {
+        // READ BEFORE THE REQUEST IS CONSUMED: the peer chain lives on the
+        // request's extensions, and `into_inner` drops them.
+        let caller = caller_common_name(&request);
+        let deadline = Deadline::of(&request);
+        let req = request.into_inner();
+        // THE CLAIMED SCOPE ONLY WHEN THE CALL WOULD BE ADMITTED, as
+        // `block-db` records its own sync: a refused caller's claim is noise.
+        let recorded = if sync::admit(caller.as_deref(), req.scope.as_ref()).is_ok() {
+            tel_scope(req.scope.as_ref())
+        } else {
+            yadgar_telemetry::observe::Scope {
+                request_id: req
+                    .scope
+                    .as_ref()
+                    .map(|s| s.request_id.clone())
+                    .unwrap_or_default(),
+                ..Default::default()
+            }
+        };
+        let call = Call::start(SERVICE, "SyncBlocks", Kind::Write, recorded);
+        call.run(
+            self.sync(caller.as_deref(), req, deadline),
+            |r| one(r, r.declared),
             status_name,
         )
         .await

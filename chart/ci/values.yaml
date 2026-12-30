@@ -34,9 +34,10 @@ tls:
 blockDb:
   tls:
     enabled: true
-# networkPolicy.clients: the same list as `chart/values.yaml` (stage B5 of
-# `plans/the-block-module.md`). Only the gateway calls this service, so every
-# offline render measures the shipped admission rule. `tests/chart_clients.rs`
-# holds both files to `[gateway]`.
+# networkPolicy.clients: the gateway (stage B5 of `plans/the-block-module.md`)
+# and the seeder, which calls `SyncBlocks` (seeds SD-B3, ADR-1886). The seeds
+# plan's SD-B3 fence names this file only, so `chart/values.yaml` still ships
+# `[gateway]`; the parent chart states the live list. `tests/chart_clients.rs`
+# holds this file to `[gateway, seeder]` and `chart/values.yaml` to `[gateway]`.
 networkPolicy:
-  clients: [gateway]
+  clients: [gateway, seeder]
