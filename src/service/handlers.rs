@@ -10,7 +10,7 @@ use yadgar_telemetry::grpc::status_name;
 use yadgar_telemetry::observe::{Call, Outcome};
 use yadgar_telemetry::pb::yadgar::telemetry::v1::Kind;
 
-use super::{bounds, passthrough, sync, tel_scope, Block};
+use super::{passthrough, sync, tel_scope, Block};
 use crate::pb::yadgar::block::v1 as db;
 use crate::pb::yadgar::blockapi::v1 as api;
 use crate::pb::yadgar::blockapi::v1::block_service_server::BlockService;
@@ -46,31 +46,8 @@ impl BlockService for Block {
         );
         call.run(
             async move {
-                // Every bound before any upstream call (plan, "Fields and bounds").
-                bounds::check_key(&req.idempotency)?;
-                bounds::check_name(&req.name)?;
-                bounds::check_byte_cap(req.byte_cap, true)?;
-                bounds::check_content(&req.content, bounds::create_cap(req.byte_cap))?;
-                // The name claim (seeds OR4 (c)) before the write: a name a
-                // SYSTEM, ORG or caller's TEAM row holds is ALREADY_EXISTS.
-                self.check_claim(deadline, &req.scope, &req.name).await?;
-                // No level: `block-db` makes a USER row (ADR-1688).
-                let request = db::CreateBlockRequest {
-                    idempotency: req.idempotency,
-                    scope: req.scope,
-                    name: req.name,
-                    byte_cap: req.byte_cap,
-                    content: req.content,
-                };
-                let created = deadline
-                    .call(self.ceiling, tonic::Request::new(request), |r| {
-                        let mut db = self.db.clone();
-                        async move { db.create_block(r).await }
-                    })
-                    .await
-                    .map_err(|e| passthrough(e, "create"))?
-                    .into_inner();
-                Ok(api::CreateBlockResponse { meta: created.meta })
+                // Every bound, the lookup, the claim and the write: `keyed`.
+                self.create(req, deadline).await
             },
             |r| one(r, 1),
             status_name,

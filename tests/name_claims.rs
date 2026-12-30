@@ -93,7 +93,11 @@ async fn a_name_a_system_org_or_caller_team_row_holds_is_refused_naming_its_urn(
             "{level:?}: the message names the governed URN: {refused:?}"
         );
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.order, vec!["ResolveBlocks"], "{level:?}");
+        assert_eq!(
+            seen.order,
+            vec!["LookupWrite", "ResolveBlocks"],
+            "{level:?}"
+        );
         assert!(seen.create.is_empty(), "{level:?}: nothing reaches the -db");
         assert_eq!(
             seen.resolve,
@@ -128,7 +132,10 @@ async fn a_name_only_a_starter_row_holds_is_created_as_an_overlay() {
         .into_inner();
     assert_eq!(created.meta.unwrap().id, "yadgar:block:mine");
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.order, vec!["ResolveBlocks", "CreateBlock"]);
+    assert_eq!(
+        seen.order,
+        vec!["LookupWrite", "ResolveBlocks", "CreateBlock"]
+    );
     assert_eq!(seen.create[0].name, "rules");
 }
 
@@ -150,7 +157,7 @@ async fn a_claim_on_another_name_does_not_refuse_the_create() {
         .expect("an unclaimed name is created");
     assert_eq!(
         seen.lock().unwrap().order,
-        vec!["ResolveBlocks", "CreateBlock"]
+        vec!["LookupWrite", "ResolveBlocks", "CreateBlock"]
     );
 }
 
@@ -181,7 +188,7 @@ async fn an_ambiguous_name_is_left_to_the_store_whose_refusal_names_the_urn() {
     assert_eq!(refused.message(), message);
     assert_eq!(
         seen.lock().unwrap().order,
-        vec!["ResolveBlocks", "CreateBlock"]
+        vec!["LookupWrite", "ResolveBlocks", "CreateBlock"]
     );
 }
 
@@ -199,5 +206,81 @@ async fn an_unreadable_claim_fails_the_create_with_no_write() {
         .await
         .expect_err("the store is down");
     assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
-    assert_eq!(seen.lock().unwrap().order, vec!["ResolveBlocks"]);
+    assert_eq!(
+        seen.lock().unwrap().order,
+        vec!["LookupWrite", "ResolveBlocks"]
+    );
+}
+
+/// F2 (kills `origin != Starter`): the winner of the name is the caller's OWN
+/// USER row. It is not a claim, so the create goes on to the store, which
+/// decides (it refuses a live name of the same owner, naming the URN).
+#[tokio::test]
+async fn the_callers_own_user_row_is_not_a_claim_and_the_create_reaches_the_store() {
+    let (service, seen) = wire(Script {
+        resolve: resolved(holder(
+            Level::User,
+            Origin::User,
+            "yadgar:block:0e0e0e0e-0000-5000-8000-000000000006",
+        )),
+        create: Some(Ok(db::CreateBlockResponse {
+            meta: Some(common::Meta {
+                id: "yadgar:block:mine".into(),
+                version: 1,
+                ..Default::default()
+            }),
+        })),
+        ..Default::default()
+    })
+    .await;
+    service
+        .create_block(Request::new(create("rules")))
+        .await
+        .expect("the claim does not refuse the caller's own USER row");
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.order,
+        vec!["LookupWrite", "ResolveBlocks", "CreateBlock"]
+    );
+    assert_eq!(seen.create[0].name, "rules");
+}
+
+/// F1 (D9): a recorded create replays BEFORE the claim, even when the
+/// resolved set now holds an ORG winner of the name (it landed after the first
+/// attempt). No ResolveBlocks and no CreateBlock is sent.
+#[tokio::test]
+async fn a_recorded_create_replays_before_the_claim_even_when_an_org_row_now_holds_the_name() {
+    let recorded = Some(common::Meta {
+        id: "yadgar:block:mine".into(),
+        version: 1,
+        ..Default::default()
+    });
+    let (service, seen) = wire(Script {
+        lookup: Some(Ok(db::LookupWriteResponse {
+            outcome: Some(db::lookup_write_response::Outcome::Create(
+                db::CreateBlockResponse {
+                    meta: recorded.clone(),
+                },
+            )),
+        })),
+        resolve: resolved(holder(
+            Level::Org,
+            Origin::Governed,
+            "yadgar:block:0e0e0e0e-0000-5000-8000-000000000007",
+        )),
+        ..Default::default()
+    })
+    .await;
+    let replayed = service
+        .create_block(Request::new(create("rules")))
+        .await
+        .expect("the replay")
+        .into_inner();
+    assert_eq!(replayed.meta, recorded);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.order, vec!["LookupWrite"], "no claim read, no write");
+    assert_eq!(seen.lookup[0].rpc, db::WriteRpc::CreateBlock as i32);
+    assert_eq!(seen.lookup[0].idempotency, create("rules").idempotency);
+    assert_eq!(seen.lookup[0].scope, u1());
+    assert_eq!(seen.lookup[0].caller_fingerprint.len(), 32);
 }

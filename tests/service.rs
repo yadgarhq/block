@@ -50,7 +50,10 @@ async fn a_create_reaches_the_store_with_its_key_and_fields() {
 
     let seen = seen.lock().unwrap();
     // The name-claim read in the caller's scope (seeds SD-B3), then the create.
-    assert_eq!(seen.order, vec!["ResolveBlocks", "CreateBlock"]);
+    assert_eq!(
+        seen.order,
+        vec!["LookupWrite", "ResolveBlocks", "CreateBlock"]
+    );
     assert_eq!(
         seen.resolve,
         vec![db::ResolveBlocksRequest { scope: scope() }]

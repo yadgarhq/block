@@ -1,4 +1,4 @@
-//! Edit and remove: the keyed lookup (ADR-1051), the read, the
+//! Create, edit and remove: the keyed lookup (ADR-1051), the read, the
 //! `SEEDED_READ_ONLY` check, and the CAS write (plan, B5 "Behaviour"), in
 //! task's order (`src/service/keyed.rs`).
 //!
@@ -93,6 +93,56 @@ impl Block {
                 },
             )
             .await
+    }
+
+    /// `CreateBlock`: request checks; the lookup (a hit replays the recorded
+    /// create, BEFORE the name claim: D9, a governed row that landed after the
+    /// first attempt must not turn the retry into a refusal); the name claim;
+    /// the create.
+    pub(super) async fn create(
+        &self,
+        req: api::CreateBlockRequest,
+        deadline: Deadline,
+    ) -> Result<api::CreateBlockResponse, Status> {
+        bounds::check_key(&req.idempotency)?;
+        bounds::check_name(&req.name)?;
+        bounds::check_byte_cap(req.byte_cap, true)?;
+        bounds::check_content(&req.content, bounds::create_cap(req.byte_cap))?;
+        if let Lookup::Hit(outcome) = self
+            .look_up(
+                deadline,
+                &req.scope,
+                &req.idempotency,
+                db::WriteRpc::CreateBlock,
+                fingerprint::create_block(&req),
+            )
+            .await?
+        {
+            let recorded = replayed_create(outcome)?;
+            return Ok(api::CreateBlockResponse {
+                meta: recorded.meta,
+            });
+        }
+        // The name claim (seeds OR4 (c)) before the write: a name a SYSTEM,
+        // ORG or caller's TEAM row holds is ALREADY_EXISTS.
+        self.check_claim(deadline, &req.scope, &req.name).await?;
+        // No level: `block-db` makes a USER row (ADR-1688).
+        let request = db::CreateBlockRequest {
+            idempotency: req.idempotency,
+            scope: req.scope,
+            name: req.name,
+            byte_cap: req.byte_cap,
+            content: req.content,
+        };
+        let created = deadline
+            .call(self.ceiling, tonic::Request::new(request), |r| {
+                let mut db = self.db.clone();
+                async move { db.create_block(r).await }
+            })
+            .await
+            .map_err(|e| passthrough(e, "create"))?
+            .into_inner();
+        Ok(api::CreateBlockResponse { meta: created.meta })
     }
 
     /// `EditBlock`: request checks; the caller fingerprint; the lookup; the
@@ -250,6 +300,13 @@ fn wrong_arm(rpc: &str) -> Status {
         "block-db answered a lookup with another write's outcome"
     );
     Status::internal("the block store replayed an outcome for another write")
+}
+
+fn replayed_create(outcome: Box<Outcome>) -> Result<db::CreateBlockResponse, Status> {
+    match *outcome {
+        Outcome::Create(recorded) => Ok(recorded),
+        _ => Err(wrong_arm("CreateBlock")),
+    }
 }
 
 fn replayed_update(outcome: Box<Outcome>) -> Result<db::UpdateBlockResponse, Status> {

@@ -19,16 +19,16 @@
 //! dropped or derived here. `block-db` validates the set, takes the sentinel
 //! lock and answers the counts.
 //!
-//! **THE STORE'S WORDS REACH THE SEEDER** on `INVALID_ARGUMENT` (the seed key
-//! and index, or the owner budget) and on `FAILED_PRECONDITION` (the
-//! mass-removal guard's two counts). The seeder is the only admitted caller,
-//! and those messages are what it logs to tell an operator which entry to fix.
-//! Every other code goes through [`super::passthrough`].
+//! **THE STORE'S WORDS REACH THE SEEDER ON EVERY CODE** (ADR-1804): the seed
+//! key and index, the mass-removal guard's counts, a caller-gate
+//! `PERMISSION_DENIED`. The seeder is the only admitted caller, and those
+//! messages are what it logs to tell an operator what to fix. Nothing goes
+//! through [`super::passthrough`].
 
 use tonic::Status;
 use yadgar_dial::Deadline;
 
-use super::{passthrough, Block};
+use super::Block;
 use crate::pb::yadgar::block::v1 as db;
 use crate::pb::yadgar::blockapi::v1 as api;
 use crate::pb::yadgar::common::v1 as common;
@@ -79,21 +79,18 @@ fn relay(req: api::SyncBlocksRequest) -> db::SyncBlocksRequest {
     }
 }
 
-/// A store refusal of a sync: the store's message on `INVALID_ARGUMENT` and
-/// `FAILED_PRECONDITION`, [`passthrough`] for every other code.
+/// A store refusal of a sync, forwarded with its code AND message intact
+/// (ADR-1804; as agent-prompt's). The seeder is the only admitted caller, and
+/// the message is what it logs to tell an operator what failed: a caller-gate
+/// `PERMISSION_DENIED` must not read as "the block store is unavailable".
 fn refused(status: Status) -> Status {
-    match status.code() {
-        tonic::Code::InvalidArgument | tonic::Code::FailedPrecondition => {
-            tracing::warn!(
-                op = "sync",
-                code = ?status.code(),
-                db_message = status.message(),
-                "block-db refused a sync"
-            );
-            Status::new(status.code(), status.message().to_string())
-        }
-        _ => passthrough(status, "sync"),
-    }
+    tracing::warn!(
+        op = "sync",
+        code = ?status.code(),
+        db_message = status.message(),
+        "block-db refused a sync"
+    );
+    Status::new(status.code(), status.message().to_string())
 }
 
 impl Block {
