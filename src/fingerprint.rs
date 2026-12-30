@@ -20,6 +20,8 @@ use sha2::{Digest, Sha256};
 
 use crate::pb::yadgar::blockapi::v1 as api;
 
+/// The method path `CreateBlock` is served at.
+pub const CREATE_BLOCK: &str = "/yadgar.blockapi.v1.BlockService/CreateBlock";
 /// The method path `EditBlock` is served at.
 pub const EDIT_BLOCK: &str = "/yadgar.blockapi.v1.BlockService/EditBlock";
 /// The method path `RemoveBlock` is served at.
@@ -32,6 +34,22 @@ fn digest(path: &str, encoded: &[u8]) -> Vec<u8> {
     hash.update([0u8]);
     hash.update(encoded);
     hash.finalize().to_vec()
+}
+
+/// The `CreateBlockRequest` the fingerprint encodes: `scope` and
+/// `idempotency` absent.
+pub fn normalised_create(req: &api::CreateBlockRequest) -> api::CreateBlockRequest {
+    api::CreateBlockRequest {
+        scope: None,
+        idempotency: None,
+        ..req.clone()
+    }
+}
+
+/// The caller fingerprint of a `CreateBlock`. The refusal-path lookup sends it (`block-db`
+/// requires 32 bytes); the create write carries none, so it is not stored.
+pub fn create_block(req: &api::CreateBlockRequest) -> Vec<u8> {
+    digest(CREATE_BLOCK, &normalised_create(req).encode_to_vec())
 }
 
 /// The `EditBlockRequest` the fingerprint encodes: `scope` and `idempotency`

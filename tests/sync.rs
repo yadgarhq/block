@@ -181,3 +181,31 @@ async fn a_store_refusal_of_the_set_keeps_its_message() {
         assert_eq!(refused.message(), message);
     }
 }
+
+/// F3: every store code reaches the seeder with its message intact, the
+/// caller-gate refusal PERMISSION_DENIED included (it used to arrive as
+/// INTERNAL "the block store is unavailable").
+#[tokio::test]
+async fn a_store_permission_denied_reaches_the_seeder_with_the_store_s_text() {
+    let message = "block-caller: the client certificate names \"gateway-caller\"";
+    for code in [
+        Code::PermissionDenied,
+        Code::Unavailable,
+        Code::Internal,
+        Code::ResourceExhausted,
+    ] {
+        let rig = Rig::start(Script {
+            sync: Some(Err((code, message.into()))),
+            ..Default::default()
+        })
+        .await;
+        let refused = rig
+            .client(Some(SEEDER))
+            .await
+            .sync_blocks(Request::new(request(U0)))
+            .await
+            .expect_err("the store refused");
+        assert_eq!(refused.code(), code, "{refused:?}");
+        assert_eq!(refused.message(), message, "{code:?}");
+    }
+}

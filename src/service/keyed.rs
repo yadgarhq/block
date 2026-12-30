@@ -1,4 +1,4 @@
-//! Edit and remove: the keyed lookup (ADR-1051), the read, the
+//! Create, edit and remove: the keyed lookup (ADR-1051), the read, the
 //! `SEEDED_READ_ONLY` check, and the CAS write (plan, B5 "Behaviour"), in
 //! task's order (`src/service/keyed.rs`).
 //!
@@ -93,6 +93,61 @@ impl Block {
                 },
             )
             .await
+    }
+
+    /// `CreateBlock`: request checks; the name claim; the create.
+    ///
+    /// **THE KEY'S LEDGER IS CONSULTED ONLY WHEN THE CLAIM WOULD REFUSE (D9).**
+    /// A governed row that landed after the first attempt makes the claim
+    /// refuse a retry the store would replay. So a refusal asks the ledger. A
+    /// HIT sends the create to the store: its claim step runs before its
+    /// governed check, and replays an identical payload or refuses a different
+    /// one (DIFFERENT_REQUEST). The hit is NEVER replayed from here: a create
+    /// claim stores no caller fingerprint, so the lookup cannot tell a retry
+    /// from another request under the same key. A MISS refuses with the
+    /// claim's ALREADY_EXISTS and sends nothing. An admitted create skips the
+    /// lookup: the store's claim already replays it.
+    pub(super) async fn create(
+        &self,
+        req: api::CreateBlockRequest,
+        deadline: Deadline,
+    ) -> Result<api::CreateBlockResponse, Status> {
+        bounds::check_key(&req.idempotency)?;
+        bounds::check_name(&req.name)?;
+        bounds::check_byte_cap(req.byte_cap, true)?;
+        bounds::check_content(&req.content, bounds::create_cap(req.byte_cap))?;
+        // The name claim (seeds OR4 (c)) before the write.
+        if let Some(refusal) = self.check_claim(deadline, &req.scope, &req.name).await? {
+            let held = self
+                .look_up(
+                    deadline,
+                    &req.scope,
+                    &req.idempotency,
+                    db::WriteRpc::CreateBlock,
+                    fingerprint::create_block(&req),
+                )
+                .await?;
+            if matches!(held, Lookup::Miss(_)) {
+                return Err(refusal);
+            }
+        }
+        // No level: `block-db` makes a USER row (ADR-1688).
+        let request = db::CreateBlockRequest {
+            idempotency: req.idempotency,
+            scope: req.scope,
+            name: req.name,
+            byte_cap: req.byte_cap,
+            content: req.content,
+        };
+        let created = deadline
+            .call(self.ceiling, tonic::Request::new(request), |r| {
+                let mut db = self.db.clone();
+                async move { db.create_block(r).await }
+            })
+            .await
+            .map_err(|e| passthrough(e, "create"))?
+            .into_inner();
+        Ok(api::CreateBlockResponse { meta: created.meta })
     }
 
     /// `EditBlock`: request checks; the caller fingerprint; the lookup; the

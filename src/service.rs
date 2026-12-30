@@ -67,12 +67,16 @@ impl Block {
     /// URN), go on to `block-db`, whose create transaction refuses both with
     /// `ALREADY_EXISTS` naming a URN. So does a governed row that lands after
     /// this read.
+    ///
+    /// `Ok(None)` admits the create. `Ok(Some(refusal))` is the claim's
+    /// ALREADY_EXISTS, returned as data so the caller can consult the key's
+    /// ledger before it refuses (see `keyed::create`). `Err` is a failed read.
     async fn check_claim(
         &self,
         deadline: Deadline,
         scope: &Option<common::Scope>,
         name: &str,
-    ) -> Result<(), Status> {
+    ) -> Result<Option<Status>, Status> {
         let resolved = deadline
             .call(
                 self.ceiling,
@@ -88,20 +92,20 @@ impl Block {
             .map_err(|e| passthrough(e, "create-claim"))?
             .into_inner();
         let Some(holder) = resolved.blocks.iter().find(|b| b.name == name) else {
-            return Ok(());
+            return Ok(None);
         };
         let governed = holder.origin == common::Origin::System as i32
             || holder.origin == common::Origin::Governed as i32;
         if !governed {
-            return Ok(());
+            return Ok(None);
         }
         let level = common::Level::try_from(holder.level)
             .map_or("governed", |l| l.as_str_name().trim_start_matches("LEVEL_"));
         let id = holder.meta.as_ref().map_or("", |m| m.id.as_str());
-        Err(Status::already_exists(format!(
+        Ok(Some(Status::already_exists(format!(
             "block {name:?} is held by the {level} block {id}; a USER block cannot overlay it \
              under the same name (ADR-1618), and nothing was written"
-        )))
+        ))))
     }
 }
 
