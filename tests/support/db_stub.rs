@@ -32,6 +32,7 @@ pub struct Seen {
     pub update: Vec<db::UpdateBlockRequest>,
     pub delete: Vec<db::DeleteBlockRequest>,
     pub lookup: Vec<db::LookupWriteRequest>,
+    pub sync: Vec<db::SyncBlocksRequest>,
     /// The RPC name of every call, in arrival order.
     pub order: Vec<&'static str>,
 }
@@ -52,6 +53,7 @@ pub struct Script {
     pub update: Option<Canned<db::UpdateBlockResponse>>,
     pub delete: Option<Canned<db::DeleteBlockResponse>>,
     pub lookup: Option<Canned<db::LookupWriteResponse>>,
+    pub sync: Option<Canned<db::SyncBlocksResponse>>,
     /// Wait this long before answering any call.
     pub delay: Option<Duration>,
 }
@@ -142,6 +144,15 @@ impl BlockDbService for DbStub {
         self.seen.lock().unwrap().lookup.push(request.into_inner());
         answer(&self.script.lookup)
     }
+
+    async fn sync_blocks(
+        &self,
+        request: Request<db::SyncBlocksRequest>,
+    ) -> Result<Response<db::SyncBlocksResponse>, Status> {
+        self.arrive("SyncBlocks").await;
+        self.seen.lock().unwrap().sync.push(request.into_inner());
+        answer(&self.script.sync)
+    }
 }
 
 /// Serve a `DbStub` on loopback and return its port and its record.
@@ -219,8 +230,27 @@ pub fn key(k: &str) -> Option<common::Idempotency> {
 }
 
 /// A stored row as `block-db` returns it: id `yadgar:block:<name>`, a cap of
-/// 2,048 bytes, and the SHA-256 of `content`.
+/// 2,048 bytes, and the SHA-256 of `content`. Its origin is the one a row at
+/// `level` has unless stated ([`seeded_row`]): USER at USER, SYSTEM at
+/// SYSTEM, GOVERNED at ORG and TEAM.
 pub fn row(name: &str, level: common::Level, version: u64, content: &str) -> db::Block {
+    let origin = match level {
+        common::Level::User => common::Origin::User,
+        common::Level::System => common::Origin::System,
+        common::Level::Org | common::Level::Team => common::Origin::Governed,
+        common::Level::Unspecified => common::Origin::Unspecified,
+    };
+    seeded_row(name, level, origin, version, content)
+}
+
+/// [`row`], with its origin stated: a STARTER row sits at level SYSTEM.
+pub fn seeded_row(
+    name: &str,
+    level: common::Level,
+    origin: common::Origin,
+    version: u64,
+    content: &str,
+) -> db::Block {
     db::Block {
         meta: Some(common::Meta {
             id: format!("yadgar:block:{name}"),
@@ -232,6 +262,8 @@ pub fn row(name: &str, level: common::Level, version: u64, content: &str) -> db:
         byte_cap: 2_048,
         content: content.to_string(),
         content_sha256: Sha256::digest(content.as_bytes()).to_vec(),
+        origin: origin as i32,
+        shadowed_by: common::Level::Unspecified as i32,
     }
 }
 

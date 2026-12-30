@@ -3,17 +3,21 @@
 //!
 //! The files split as agent-prompt's do: the five trait methods are in
 //! `handlers`; the keyed writes (edit and remove, ADR-1051) are in `keyed`;
-//! the request checks are in `bounds`; everything they call is here. The
-//! `SEEDED_READ_ONLY` check is `crate::seeded`.
+//! the request checks are in `bounds`; the seeder's `SyncBlocks` relay is in
+//! `sync`; everything they call is here. The `SEEDED_READ_ONLY` check is
+//! `crate::seeded`; the create's name claim is [`Block::check_claim`].
 
 use tonic::Status;
+use yadgar_dial::Deadline;
 
+use crate::pb::yadgar::block::v1 as db;
 use crate::pb::yadgar::block::v1::block_db_service_client::BlockDbServiceClient;
 use crate::pb::yadgar::common::v1 as common;
 
 mod bounds;
 mod handlers;
 mod keyed;
+mod sync;
 
 /// Copy the scope fields a record needs, before the request is consumed. An
 /// absent scope yields empty strings: telemetry must never be the thing that
@@ -42,6 +46,62 @@ impl Block {
             db: BlockDbServiceClient::new(channel),
             ceiling,
         }
+    }
+}
+
+impl Block {
+    /// THE NAME CLAIM (The lock, 6; seeds OR4 (c); ADR-1618). A create of a
+    /// USER block whose name a live SYSTEM row, the ORG row or a TEAM row of
+    /// one of the caller's teams holds is `ALREADY_EXISTS` naming that row's
+    /// URN, and no `CreateBlock` is sent. A name only a STARTER row holds is
+    /// admitted: the create is an overlay.
+    ///
+    /// **ONE `ResolveBlocks`, CLASSIFIED BY `origin`.** The resolved set holds
+    /// the winner of every name by ADR-1618's ladder, so the name's winner is
+    /// governed exactly when its origin is SYSTEM or GOVERNED. A STARTER row
+    /// sits at level SYSTEM too, which is why `level` is never read here.
+    ///
+    /// **WHAT THIS DOES NOT DECIDE IS LEFT TO THE STORE.** The caller's own
+    /// USER row of the name, and a name two of the caller's teams define (the
+    /// resolved set leaves it out and lists it as ambiguous, ADR-1691, with no
+    /// URN), go on to `block-db`, whose create transaction refuses both with
+    /// `ALREADY_EXISTS` naming a URN. So does a governed row that lands after
+    /// this read.
+    async fn check_claim(
+        &self,
+        deadline: Deadline,
+        scope: &Option<common::Scope>,
+        name: &str,
+    ) -> Result<(), Status> {
+        let resolved = deadline
+            .call(
+                self.ceiling,
+                tonic::Request::new(db::ResolveBlocksRequest {
+                    scope: scope.clone(),
+                }),
+                |r| {
+                    let mut db = self.db.clone();
+                    async move { db.resolve_blocks(r).await }
+                },
+            )
+            .await
+            .map_err(|e| passthrough(e, "create-claim"))?
+            .into_inner();
+        let Some(holder) = resolved.blocks.iter().find(|b| b.name == name) else {
+            return Ok(());
+        };
+        let governed = holder.origin == common::Origin::System as i32
+            || holder.origin == common::Origin::Governed as i32;
+        if !governed {
+            return Ok(());
+        }
+        let level = common::Level::try_from(holder.level)
+            .map_or("governed", |l| l.as_str_name().trim_start_matches("LEVEL_"));
+        let id = holder.meta.as_ref().map_or("", |m| m.id.as_str());
+        Err(Status::already_exists(format!(
+            "block {name:?} is held by the {level} block {id}; a USER block cannot overlay it \
+             under the same name (ADR-1618), and nothing was written"
+        )))
     }
 }
 

@@ -1,8 +1,9 @@
 //! Who may reach block (stage B5 of `plans/the-block-module.md`, criterion 15).
 //!
-//! `networkPolicy.clients` is exactly `[gateway]` in `chart/values.yaml` and in
-//! `chart/ci/values.yaml`: only the gateway calls this service (the seeds
-//! plan's SD-B3 adds `seeder` later). `block-db` admits `block` through its own
+//! `networkPolicy.clients` is exactly `[gateway]` in `chart/values.yaml`, and
+//! `[gateway, seeder]` in `chart/ci/values.yaml`: the seeds plan's SD-B3 adds
+//! the seeder, which calls `SyncBlocks`, to the CI override only (its fence
+//! names that file; the parent chart states the live list). `block-db` admits `block` through its own
 //! list (B2), and module egress policies are declined (task
 //! `networkpolicy.yaml:41-42`), so nothing here names the store. The module's NetworkPolicy is
 //! ingress-only, admits its callers by that list, and renders no egress rule.
@@ -71,16 +72,19 @@ fn the_values_ship_gateway_as_the_only_client() {
     assert_eq!(clients_lines("values.yaml"), ["  clients: [gateway]"]);
 }
 
-/// The CI override names the same list, so every offline render and lint
-/// (`chart_values_override.py` passes this file as `-f`) measures the
-/// shipped admission rule, and a later edit to one file shows in the other.
+/// The CI override names the gateway and the seeder (seeds SD-B3 criterion
+/// 5), so every offline render and lint (`chart_values_override.py` passes
+/// this file as `-f`) measures the rule with the seeder admitted.
 #[test]
-fn the_ci_values_name_gateway_as_the_only_client() {
-    assert_eq!(clients_lines("ci/values.yaml"), ["  clients: [gateway]"]);
+fn the_ci_values_name_gateway_and_seeder_as_the_clients() {
+    assert_eq!(
+        clients_lines("ci/values.yaml"),
+        ["  clients: [gateway, seeder]"]
+    );
 }
 
 #[test]
-fn the_ingress_policy_admits_gateway_only_and_has_no_egress_rule() {
+fn the_ingress_policy_admits_its_clients_only_and_has_no_egress_rule() {
     let out = render(&["networkPolicy.enabled=true"]);
     let policies = docs(&out, "NetworkPolicy");
     assert_eq!(policies.len(), 1, "one policy: {policies:?}");
@@ -99,7 +103,7 @@ fn the_ingress_policy_admits_gateway_only_and_has_no_egress_rule() {
         .iter()
         .filter(|l| l.starts_with("app:"))
         .collect();
-    assert_eq!(callers, [&"app: gateway"], "{body:?}");
+    assert_eq!(callers, [&"app: gateway", &"app: seeder"], "{body:?}");
     assert!(body.contains(&"port: 50052"), "{body:?}");
 }
 
