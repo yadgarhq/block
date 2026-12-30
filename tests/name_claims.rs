@@ -95,7 +95,7 @@ async fn a_name_a_system_org_or_caller_team_row_holds_is_refused_naming_its_urn(
         let seen = seen.lock().unwrap();
         assert_eq!(
             seen.order,
-            vec!["LookupWrite", "ResolveBlocks"],
+            vec!["ResolveBlocks", "LookupWrite"],
             "{level:?}"
         );
         assert!(seen.create.is_empty(), "{level:?}: nothing reaches the -db");
@@ -132,10 +132,7 @@ async fn a_name_only_a_starter_row_holds_is_created_as_an_overlay() {
         .into_inner();
     assert_eq!(created.meta.unwrap().id, "yadgar:block:mine");
     let seen = seen.lock().unwrap();
-    assert_eq!(
-        seen.order,
-        vec!["LookupWrite", "ResolveBlocks", "CreateBlock"]
-    );
+    assert_eq!(seen.order, vec!["ResolveBlocks", "CreateBlock"]);
     assert_eq!(seen.create[0].name, "rules");
 }
 
@@ -157,7 +154,7 @@ async fn a_claim_on_another_name_does_not_refuse_the_create() {
         .expect("an unclaimed name is created");
     assert_eq!(
         seen.lock().unwrap().order,
-        vec!["LookupWrite", "ResolveBlocks", "CreateBlock"]
+        vec!["ResolveBlocks", "CreateBlock"]
     );
 }
 
@@ -188,7 +185,7 @@ async fn an_ambiguous_name_is_left_to_the_store_whose_refusal_names_the_urn() {
     assert_eq!(refused.message(), message);
     assert_eq!(
         seen.lock().unwrap().order,
-        vec!["LookupWrite", "ResolveBlocks", "CreateBlock"]
+        vec!["ResolveBlocks", "CreateBlock"]
     );
 }
 
@@ -206,10 +203,7 @@ async fn an_unreadable_claim_fails_the_create_with_no_write() {
         .await
         .expect_err("the store is down");
     assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
-    assert_eq!(
-        seen.lock().unwrap().order,
-        vec!["LookupWrite", "ResolveBlocks"]
-    );
+    assert_eq!(seen.lock().unwrap().order, vec!["ResolveBlocks"]);
 }
 
 /// F2 (kills `origin != Starter`): the winner of the name is the caller's OWN
@@ -238,49 +232,121 @@ async fn the_callers_own_user_row_is_not_a_claim_and_the_create_reaches_the_stor
         .await
         .expect("the claim does not refuse the caller's own USER row");
     let seen = seen.lock().unwrap();
-    assert_eq!(
-        seen.order,
-        vec!["LookupWrite", "ResolveBlocks", "CreateBlock"]
-    );
+    assert_eq!(seen.order, vec!["ResolveBlocks", "CreateBlock"]);
     assert_eq!(seen.create[0].name, "rules");
 }
 
-/// F1 (D9): a recorded create replays BEFORE the claim, even when the
-/// resolved set now holds an ORG winner of the name (it landed after the first
-/// attempt). No ResolveBlocks and no CreateBlock is sent.
+/// F1 (D9). The claim runs first and only a REFUSAL consults the ledger.
+/// A recorded lookup is never replayed from here: the create's claim stores no
+/// caller fingerprint, so the lookup cannot tell a retry from a different
+/// request under the same key. The store's own claim step decides, before its
+/// governed check: it replays an identical payload and refuses a different one
+/// as DIFFERENT_REQUEST.
+fn recorded_create() -> db::LookupWriteResponse {
+    db::LookupWriteResponse {
+        outcome: Some(db::lookup_write_response::Outcome::Create(
+            db::CreateBlockResponse {
+                meta: Some(common::Meta {
+                    id: "yadgar:block:mine".into(),
+                    version: 1,
+                    ..Default::default()
+                }),
+            },
+        )),
+    }
+}
+
+fn org_row_landed() -> Option<Result<db::ResolveBlocksResponse, (Code, String)>> {
+    resolved(holder(
+        Level::Org,
+        Origin::Governed,
+        "yadgar:block:0e0e0e0e-0000-5000-8000-000000000007",
+    ))
+}
+
+/// Same key, identical payload, an ORG row landed in between: the claim would
+/// refuse, the ledger holds the key, so the create goes to the store, whose
+/// replay comes back.
 #[tokio::test]
-async fn a_recorded_create_replays_before_the_claim_even_when_an_org_row_now_holds_the_name() {
-    let recorded = Some(common::Meta {
-        id: "yadgar:block:mine".into(),
-        version: 1,
-        ..Default::default()
+async fn a_retry_after_a_governed_row_landed_reaches_the_store_which_replays_it() {
+    let replay = recorded_create().outcome.and_then(|o| match o {
+        db::lookup_write_response::Outcome::Create(c) => Some(c),
+        _ => None,
     });
     let (service, seen) = wire(Script {
-        lookup: Some(Ok(db::LookupWriteResponse {
-            outcome: Some(db::lookup_write_response::Outcome::Create(
-                db::CreateBlockResponse {
-                    meta: recorded.clone(),
-                },
-            )),
-        })),
-        resolve: resolved(holder(
-            Level::Org,
-            Origin::Governed,
-            "yadgar:block:0e0e0e0e-0000-5000-8000-000000000007",
-        )),
+        lookup: Some(Ok(recorded_create())),
+        resolve: org_row_landed(),
+        create: Some(Ok(replay.clone().unwrap())),
         ..Default::default()
     })
     .await;
-    let replayed = service
+    let answer = service
         .create_block(Request::new(create("rules")))
         .await
-        .expect("the replay")
+        .expect("the store's replay")
         .into_inner();
-    assert_eq!(replayed.meta, recorded);
+    assert_eq!(answer.meta, replay.unwrap().meta);
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.order, vec!["LookupWrite"], "no claim read, no write");
+    assert_eq!(
+        seen.order,
+        vec!["ResolveBlocks", "LookupWrite", "CreateBlock"]
+    );
     assert_eq!(seen.lookup[0].rpc, db::WriteRpc::CreateBlock as i32);
     assert_eq!(seen.lookup[0].idempotency, create("rules").idempotency);
     assert_eq!(seen.lookup[0].scope, u1());
     assert_eq!(seen.lookup[0].caller_fingerprint.len(), 32);
+    assert_eq!(seen.create[0].name, "rules");
+}
+
+/// Same key, a DIFFERENT payload, an ORG row landed: the lookup hits (it
+/// cannot tell the payloads apart), the create goes to the store, and the
+/// store's DIFFERENT_REQUEST refusal reaches the caller. It is never answered
+/// with the first create's response.
+#[tokio::test]
+async fn a_different_payload_under_a_recorded_key_is_refused_by_the_store() {
+    let (service, seen) = wire(Script {
+        lookup: Some(Ok(recorded_create())),
+        resolve: org_row_landed(),
+        create: Some(Err((
+            Code::InvalidArgument,
+            "DIFFERENT_REQUEST: the key was used for another create".into(),
+        ))),
+        ..Default::default()
+    })
+    .await;
+    let mut other = create("rules");
+    other.content = "something else".into();
+    let refused = service
+        .create_block(Request::new(other))
+        .await
+        .expect_err("the store refuses a different payload");
+    assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.order,
+        vec!["ResolveBlocks", "LookupWrite", "CreateBlock"]
+    );
+    assert_eq!(seen.create[0].content, "something else");
+}
+
+/// A fresh create on a claimed name: the ledger misses, the answer is
+/// ALREADY_EXISTS naming the URN, and nothing reaches CreateBlock.
+#[tokio::test]
+async fn a_fresh_create_on_a_claimed_name_misses_the_ledger_and_is_refused() {
+    let (service, seen) = wire(Script {
+        resolve: org_row_landed(),
+        ..Default::default()
+    })
+    .await;
+    let refused = service
+        .create_block(Request::new(create("rules")))
+        .await
+        .expect_err("claimed");
+    assert_eq!(refused.code(), Code::AlreadyExists);
+    assert!(refused
+        .message()
+        .contains("yadgar:block:0e0e0e0e-0000-5000-8000-000000000007"));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.order, vec!["ResolveBlocks", "LookupWrite"]);
+    assert!(seen.create.is_empty());
 }

@@ -95,10 +95,18 @@ impl Block {
             .await
     }
 
-    /// `CreateBlock`: request checks; the lookup (a hit replays the recorded
-    /// create, BEFORE the name claim: D9, a governed row that landed after the
-    /// first attempt must not turn the retry into a refusal); the name claim;
-    /// the create.
+    /// `CreateBlock`: request checks; the name claim; the create.
+    ///
+    /// **THE KEY'S LEDGER IS CONSULTED ONLY WHEN THE CLAIM WOULD REFUSE (D9).**
+    /// A governed row that landed after the first attempt makes the claim
+    /// refuse a retry the store would replay. So a refusal asks the ledger. A
+    /// HIT sends the create to the store: its claim step runs before its
+    /// governed check, and replays an identical payload or refuses a different
+    /// one (DIFFERENT_REQUEST). The hit is NEVER replayed from here: a create
+    /// claim stores no caller fingerprint, so the lookup cannot tell a retry
+    /// from another request under the same key. A MISS refuses with the
+    /// claim's ALREADY_EXISTS and sends nothing. An admitted create skips the
+    /// lookup: the store's claim already replays it.
     pub(super) async fn create(
         &self,
         req: api::CreateBlockRequest,
@@ -108,24 +116,21 @@ impl Block {
         bounds::check_name(&req.name)?;
         bounds::check_byte_cap(req.byte_cap, true)?;
         bounds::check_content(&req.content, bounds::create_cap(req.byte_cap))?;
-        if let Lookup::Hit(outcome) = self
-            .look_up(
-                deadline,
-                &req.scope,
-                &req.idempotency,
-                db::WriteRpc::CreateBlock,
-                fingerprint::create_block(&req),
-            )
-            .await?
-        {
-            let recorded = replayed_create(outcome)?;
-            return Ok(api::CreateBlockResponse {
-                meta: recorded.meta,
-            });
+        // The name claim (seeds OR4 (c)) before the write.
+        if let Some(refusal) = self.check_claim(deadline, &req.scope, &req.name).await? {
+            let held = self
+                .look_up(
+                    deadline,
+                    &req.scope,
+                    &req.idempotency,
+                    db::WriteRpc::CreateBlock,
+                    fingerprint::create_block(&req),
+                )
+                .await?;
+            if matches!(held, Lookup::Miss(_)) {
+                return Err(refusal);
+            }
         }
-        // The name claim (seeds OR4 (c)) before the write: a name a SYSTEM,
-        // ORG or caller's TEAM row holds is ALREADY_EXISTS.
-        self.check_claim(deadline, &req.scope, &req.name).await?;
         // No level: `block-db` makes a USER row (ADR-1688).
         let request = db::CreateBlockRequest {
             idempotency: req.idempotency,
@@ -300,13 +305,6 @@ fn wrong_arm(rpc: &str) -> Status {
         "block-db answered a lookup with another write's outcome"
     );
     Status::internal("the block store replayed an outcome for another write")
-}
-
-fn replayed_create(outcome: Box<Outcome>) -> Result<db::CreateBlockResponse, Status> {
-    match *outcome {
-        Outcome::Create(recorded) => Ok(recorded),
-        _ => Err(wrong_arm("CreateBlock")),
-    }
 }
 
 fn replayed_update(outcome: Box<Outcome>) -> Result<db::UpdateBlockResponse, Status> {

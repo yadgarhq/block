@@ -46,7 +46,7 @@ pub fn normalised_create(req: &api::CreateBlockRequest) -> api::CreateBlockReque
     }
 }
 
-/// The caller fingerprint of a `CreateBlock`. The lookup sends it (`block-db`
+/// The caller fingerprint of a `CreateBlock`. The refusal-path lookup sends it (`block-db`
 /// requires 32 bytes); the create write carries none, so it is not stored.
 pub fn create_block(req: &api::CreateBlockRequest) -> Vec<u8> {
     digest(CREATE_BLOCK, &normalised_create(req).encode_to_vec())
