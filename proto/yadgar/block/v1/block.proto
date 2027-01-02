@@ -180,6 +180,12 @@ message UpdateBlockResponse {
 }
 
 // Soft delete (D26), USER rows only, by the owner.
+//
+// THE TOMBSTONE ERASE (ADR-1719, ADR-1721). block-db erases the row once its
+// `deleted_at` is older than `retention.tombstoneDays`, a chart value that
+// every install sets. A seeded row is erased the same way. After the erase,
+// every read answers as for an id that never existed, and no operator can
+// restore the row.
 message DeleteBlockRequest {
   // THE REPLAY WINDOW (ADR-1722): as CreateBlockRequest.idempotency.
   yadgar.common.v1.Idempotency idempotency = 1;
@@ -250,6 +256,13 @@ message DeclaredBlock {
 // THE STORE HALF. Its only caller is `block`, relaying
 // yadgar.blockapi.v1.SyncBlocksRequest field for field.
 //
+// CALLER RULE (ADR-1888). It admits a call only when the client certificate
+// is `block`'s own relay leaf (`block-caller`) AND `Scope.user_id` is the
+// ADR-1623 system user, yadgar:user:01938a6e-2c00-7000-8000-000000000001.
+// Any other certificate, and any other `Scope.user_id` (the empty one
+// included), is PERMISSION_DENIED before any store write. The check on
+// `Scope.user_id` applies to the relay's leaf too.
+//
 // THE OWNER BUDGET (ADR-1689) applies to the declared set: more than 10
 // blocks, or a byte_cap sum over 16,384 bytes, for one owner at one level, is
 // INVALID_ARGUMENT naming the owner budget, and nothing is written. The
@@ -266,7 +279,10 @@ message DeclaredBlock {
 // the field. The seeder sets no field that this message gained after the
 // oldest copy on its path.
 message SyncBlocksRequest {
-  // The seeder's principal and its request_id; checked by `block`.
+  // The seeder's principal and its request_id. `user_id` must be the
+  // ADR-1623 system user (yadgar:user:01938a6e-2c00-7000-8000-000000000001);
+  // any other value, the empty one included, is PERMISSION_DENIED before any
+  // write (ADR-1888).
   yadgar.common.v1.Scope scope = 1;
   // SYSTEM, GOVERNED or STARTER. Every other value, UNSPECIFIED and USER
   // included, is INVALID_ARGUMENT.
@@ -301,9 +317,13 @@ service BlockDbService {
   rpc ListBlocks(ListBlocksRequest) returns (ListBlocksResponse);
   rpc ResolveBlocks(ResolveBlocksRequest) returns (ResolveBlocksResponse);
   rpc UpdateBlock(UpdateBlockRequest) returns (UpdateBlockResponse);
+  // Soft delete. THE TOMBSTONE ERASE: as DeleteBlockRequest.
   rpc DeleteBlock(DeleteBlockRequest) returns (DeleteBlockResponse);
   rpc LookupWrite(LookupWriteRequest) returns (LookupWriteResponse);
-  // The seeder's whole-set sync of one origin. Admits only `block`'s leaf; any
-  // other caller is PERMISSION_DENIED.
+  // The seeder's whole-set sync of one origin. Admits a call only when the
+  // client certificate is `block`'s relay leaf (`block-caller`) AND
+  // `Scope.user_id` is the ADR-1623 system user
+  // (yadgar:user:01938a6e-2c00-7000-8000-000000000001);
+  // anything else is PERMISSION_DENIED before any write (ADR-1888).
   rpc SyncBlocks(SyncBlocksRequest) returns (SyncBlocksResponse);
 }
